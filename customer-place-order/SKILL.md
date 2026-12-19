@@ -54,7 +54,7 @@ requires_approval: true
   内容不变的重试会直接返回原结果，不会重复下单 / 重复扣款。换一次新操作就换新键。
 - **预览令牌（甲 / 乙级工具）**：先不带 `confirm` 调用一次，拿到 `snapshot`（预览内容）和 `preview_token`；
   把预览里的金额、状态、影响范围用人话讲给客户，**客户同意后**再带原 `preview_token`、同一个 `idempotency_key`
-  和 `confirm=true` 调用执行。令牌 5 分钟内有效、只能用一次。
+  和 `confirm=true` 调用执行。令牌 5 分钟内有效、只能用一次；超时或被拒时重新预览一次、重新讲给客户，再执行。
 - **丙级工具**（地址 / 开票资料维护、上传、建单、BOM 行核对、搜料、推进匹配等）直接执行，无需预览令牌。
 - **BOM 行写入**必须带 `get_bom_match_status` 返回的本行 `displayReceipt`（30 分钟内有效）。
 - **409 / 已变更**：说明预览之后订单、金额、行状态被别处改了（含客户自己在网页上的操作）。重新读取最新状态，
@@ -90,8 +90,8 @@ requires_approval: true
 
 #### 2a. 本地文件上传（统一路径）
 
-所有本地文件统一使用 `upload_order_file` 上传。该工具通过 multipart/form-data 直传后端，
-不经过 base64 编码，大小文件均适用（上限 100MB）。
+所有本地文件统一使用 `upload_order_file` 上传：本地文件以 `file_base64` 传入，公网文件以 `file_url` 传入，
+由 MCP 服务以 multipart 转交后端（上限 100MB；>10MB 建议用分块上传）。
 
 **上传步骤**：
 
@@ -250,7 +250,7 @@ zip 内文件按常规命名以便后端正确分类：
 1. `list_my_coupons(status="UNUSED")` → 展示用户的未使用优惠券
 2. `list_usable_coupons(order_amount)` 可按金额查哪些券满足门槛
 
-> 目前 MCP 建单**不能直接带券**（`create_order` 没有优惠券参数）。把可用券告诉客户，说明用券需在后续报价或付款环节联系业务员处理。
+> 目前 MCP 建单**不能直接带券**（`create_order` 没有优惠券参数）。把可用券告诉客户，并如实说明客户端 MCP 建单暂不支持直接使用优惠券。
 
 ### Step 4：参数校验
 
@@ -341,7 +341,7 @@ zip 内文件按常规命名以便后端正确分类：
 | 绿档（高置信度，写明 ✓型号一致 ✓封装一致 等） | 可以直接 `confirm_bom_row(action="CONFIRM", material_id=<推荐料>, ...)`，最后统一向客户汇总 |
 | 黄档（有一个具体问题，带 `questionCode` 和选项） | **先问客户**这个问题；按答复确认推荐料（`CONFIRM`）或换料（`REPLACE`），都要带 `question_code` 和对应 `option_id`；所选物料不在选项里时，取该问题的「搜索 / 换一颗」类选项 |
 | 红档（没有候选 / 信息不足） | **先问客户**：搜一颗（见 7c）、设为客供或设为不贴；MCP 暂不能把单行交给工程师匹配，客户需要时请其联系客服 |
-| 系统判为不贴（`autoNoMount=true`） | 已处理；提交时要把这些行列给客户确认（见 7e） |
+| 系统判为不贴（`autoNoMount=true`） | 已处理；提交时要把这些行列给客户确认（见 7f） |
 | 想不贴 / 恢复贴装 | **问客户后** `set_bom_row_mount(action="NO_MOUNT" 或 "MOUNT", ...)`；自动不贴的行要先 `MOUNT` 才能再确认用料 |
 | 客户自己寄料 | **问客户后** `set_bom_row_supply(supply_action="MARK_CUSTOMER_SUPPLY", ...)`（系统自动不贴的行要先问客户并 `MOUNT`，再设客供）；取消用 `CANCEL_SUPPLY`（备料或采购已开始时会被拒，需联系客服） |
 
@@ -479,7 +479,7 @@ zip 内文件按常规命名以便后端正确分类：
 | SMT > PCB | 提示调整数量关系 |
 | DIP > SMT | 提示调整数量关系 |
 | 手机号格式错 | 追问 11 位正确号码 |
-| 想用优惠券 | MCP 建单不能直接带券，告知客户联系业务员在报价或付款环节处理 |
+| 想用优惠券 | 如实告知客户端 MCP 建单暂不支持直接使用优惠券 |
 | 内网 URL 不可访问 | 改用 upload_order_file(file_base64=...) 或分块上传 |
 | 409 内容已变更 / 回执或令牌失效 | 重新读取最新状态（`get_bom_match_status` / 重新预览），必要时重新问客户后再执行 |
 | 同一幂等键内容不同被拒 | 这是一次新操作，换新的 `idempotency_key` |
