@@ -65,12 +65,12 @@ requires_approval: true
 
 ### Step 0：确定下单模式
 
-三种入口，先问清楚用户意图：
+先问清楚用户意图：
 
 | 用户意图 | 流程 |
 |----------|------|
 | 新建订单 | Steps 1-8 完整流程（含 SMT 时 Step 7 BOM 核对必做） |
-| 已建单、继续核对 BOM 或付款 | 直接从 Step 7 / Step 8 开始 |
+| 已建单、继续核对 BOM 或付款 | 先 `get_order_detail` 看状态：草稿 / 核对中从 Step 7 开始，待客户确认或待付款从 Step 8 开始 |
 | 返单 | Step 9 返单快捷流程 |
 | 继续草稿 | Step 10 草稿恢复流程 |
 
@@ -112,19 +112,19 @@ requires_approval: true
 
 3. **上传**——按文件大小选择方式：
 
-   **常规文件（≤10MB）**：直接调用 `upload_order_file(filename, file_base64=<base64>)`
+   **常规文件（≤10MB）**：直接调用 `upload_order_file(filename, idempotency_key, file_base64=<base64>)`
 
    **大文件（>10MB）**：使用分块上传三件套，避免单次传输超时：
    1. `start_chunked_upload(filename, total_size)` → 获取 `uploadId`
    2. 按 ~256KB 分片，逐片调用 `upload_file_chunk(upload_id, index, chunk_base64)`
-   3. 全部分片传完后调用 `complete_chunked_upload(upload_id)`
+   3. 全部分片传完后调用 `complete_chunked_upload(upload_id, idempotency_key)`（`start_chunked_upload` / `upload_file_chunk` 的幂等键可选）
 
 > **为什么不用 OSS 直传**：客户端 MCP 未暴露 OSS STS 凭证工具，`upload_order_file` 已
 > 通过 multipart 直传后端，与管理端网页端上传效果一致，无需额外 OSS 步骤。
 
 #### 2b. 公网 URL 文件
 
-直接调用 `upload_order_file(filename, file_url="https://...")`
+直接调用 `upload_order_file(filename, idempotency_key, file_url="https://...")`
 
 > 注意：MCP 服务运行在云端，无法访问内网 URL（192.168.x / 10.x / 172.16-31.x / 127.x）。
 > 内网文件请用 `upload_order_file(file_base64=...)` 或分块上传。
@@ -248,9 +248,9 @@ zip 内文件按常规命名以便后端正确分类：
 下单前可查询可用优惠券：
 
 1. `list_my_coupons(status="UNUSED")` → 展示用户的未使用优惠券
-2. 用户选择后，将 `coupon_id` 传给 `create_order`
+2. `list_usable_coupons(order_amount)` 可按金额查哪些券满足门槛
 
-> 优惠券是否可用取决于订单金额是否满足门槛，后端会在下单时校验。
+> 目前 MCP 建单**不能直接带券**（`create_order` 没有优惠券参数）。把可用券告诉客户，说明用券需在后续报价或付款环节联系业务员处理。
 
 ### Step 4：参数校验
 
@@ -294,10 +294,6 @@ zip 内文件按常规命名以便后端正确分类：
 - 用已保存地址: `shipping_address_id`
 - 手动填写: `receiver_name` + `receiver_phone` + `shipping_province` + `shipping_city` + `shipping_district` + `shipping_address`
 
-**优惠参数**（可选）:
-
-- `coupon_id`: 用户选择的优惠券 ID
-
 > `order_type`（Y/P）无需传递，后端按数量自动判断：<20 样品，≥20 批量。下单渠道由服务端判定，无需传。
 
 **BOM 表头确认参数**（上传返回的待确认清单非空时，见 Step 7d）：`confirm=true`、`mapping_confirmation_fingerprint`、`mapping_confirmed_fields`；客户纠正列映射时传 `explicit_field_mapping`。
@@ -327,11 +323,13 @@ zip 内文件按常规命名以便后端正确分类：
 开了 SMT / 代购元器件的订单，建单后状态为草稿，要把 BOM 每一行的用料定下来，再提交进入工程审核。
 网页端叫「第②步 定物料」；用 MCP 时由你代客户完成，**不需要客户登录官网**。
 
-#### 7a. 启动匹配
+#### 7a. 启动匹配（进入核对阶段）
 
 1. `prepare_bom(order_id, idempotency_key)` 发起准备（解析 BOM、自动识别不贴、预检），
    `get_bom_prepare_status(order_id)` 轮询到完成。
-2. 需要重新匹配（例如刚改过表头映射）时：先告诉客户要重新智能匹配，再 `start_smart_match(order_id, idempotency_key)`。
+2. **首次必做** `start_smart_match(order_id, idempotency_key)`：只有智能匹配成功，订单才从草稿进入 **BOM 核对阶段**（`BOM_MATCHING`）；
+   之后 `get_order_detail` 确认状态为 `BOM_MATCHING`，才能做 7b 的逐行写入和 7f 的提交，否则会返回 409。
+3. 之后需要重新匹配（例如刚改过表头映射）时，先告诉客户要重新智能匹配，再调用 `start_smart_match`。
    智能匹配只是**推荐**，不等于确认，每一行仍要按 7b 处理。
 
 #### 7b. 逐行核对
@@ -341,11 +339,11 @@ zip 内文件按常规命名以便后端正确分类：
 | 行的情况 | 你要做什么 |
 |----------|------------|
 | 绿档（高置信度，写明 ✓型号一致 ✓封装一致 等） | 可以直接 `confirm_bom_row(action="CONFIRM", material_id=<推荐料>, ...)`，最后统一向客户汇总 |
-| 黄档（有一个具体问题，带 `questionCode` 和选项） | **先问客户**这个问题；按答复确认推荐料（`CONFIRM`）或换料（`REPLACE`），都要带 `question_code` 和对应 `option_id` |
-| 红档（没有候选 / 信息不足） | **先问客户**：搜一颗（见 7c）、设为客供、设为不贴，或请工程师处理 |
+| 黄档（有一个具体问题，带 `questionCode` 和选项） | **先问客户**这个问题；按答复确认推荐料（`CONFIRM`）或换料（`REPLACE`），都要带 `question_code` 和对应 `option_id`；所选物料不在选项里时，取该问题的「搜索 / 换一颗」类选项 |
+| 红档（没有候选 / 信息不足） | **先问客户**：搜一颗（见 7c）、设为客供或设为不贴；MCP 暂不能把单行交给工程师匹配，客户需要时请其联系客服 |
 | 系统判为不贴（`autoNoMount=true`） | 已处理；提交时要把这些行列给客户确认（见 7e） |
 | 想不贴 / 恢复贴装 | **问客户后** `set_bom_row_mount(action="NO_MOUNT" 或 "MOUNT", ...)`；自动不贴的行要先 `MOUNT` 才能再确认用料 |
-| 客户自己寄料 | **问客户后** `set_bom_row_supply(supply_action="MARK_CUSTOMER_SUPPLY", ...)`；取消用 `CANCEL_SUPPLY`（备料或采购已开始时会被拒，需联系客服） |
+| 客户自己寄料 | **问客户后** `set_bom_row_supply(supply_action="MARK_CUSTOMER_SUPPLY", ...)`（系统自动不贴的行要先问客户并 `MOUNT`，再设客供）；取消用 `CANCEL_SUPPLY`（备料或采购已开始时会被拒，需联系客服） |
 
 `confirm_bom_row` 参数：`order_id`、`bom_item_id`、`material_id`、`action`（`CONFIRM` 只用于本行推荐料；选别的候选或搜到的料一律 `REPLACE`）、
 `display_receipt`、`idempotency_key`；行上已有推荐结论时还要带 `expected_decision_revision`（取自 `get_bom_match_status`）；黄档带 `question_code` / `option_id`。
@@ -369,20 +367,21 @@ zip 内文件按常规命名以便后端正确分类：
   客户指出识别错了 → 带 `explicit_field_mapping` 重新提交，拿到新的清单和指纹后再按同样方式确认。
 - **建单后**（订单在草稿 / 核对阶段）：`get_bom_header_mapping` / `get_bom_original_headers` 查看，`preview_bom_header_mapping` 预览，
   问客户后 `save_bom_header_mapping(order_id, field_mapping, slot_revision, bom_revision, idempotency_key, confirm=true, mapping_confirmation_fingerprint, confirmed_fields)`。
-  保存后不会自动重新匹配，需要时按 7a 再发起智能匹配；之前的行回执全部作废，重新读取。
+  `slot_revision` / `bom_revision` 取自 `get_bom_header_mapping` 返回的 `slotRevision` / `bomRevision`。保存后不会自动重新匹配，需要时按 7a 再发起智能匹配；之前的行回执全部作废，重新读取。
 
 #### 7e. DFM 预检
 
 - `start_dfm_run(order_id, idempotency_key)` 跑完整预检（默认 3 条必选规则），`get_dfm_gate(order_id)` 看结论，`get_dfm_issues` 看明细。
-- `BLOCKED`：把原因告诉客户，通常要改文件或找工程师，不能提交。
-- 有需要确认的 `WARNING`：逐条讲给客户，客户同意后在提交时带 `dfm_warning_confirmation`。
+- 门禁三态：`PASS` 可提交；`BLOCKED` 把原因告诉客户，通常要改文件或找工程师，不能提交；`REVIEW_REQUIRED` 表示有需要确认的警告。
+- 警告明细：`get_dfm_issues(order_id, run_id)`，`run_id` 取自 `get_dfm_gate` 返回的报告 ID（或 `list_dfm_runs`）。逐条讲给客户，客户同意后在提交时带
+  `dfm_warning_confirmation={run_id, expected_review_revision, confirmed=true}`（`expected_review_revision` 同样取自门禁 / 预览返回）。
 
 #### 7f. 汇总并提交（甲级）
 
-1. 全部行处理完后，向客户汇总：绿 / 黄 / 红各多少行、换了哪些料、哪些不贴、哪些客供、预估金额（**估价，不是最终报价**：有库存按售价，无库存为预估）。
+1. 全部行处理完后，先拉一次 `submit_bom` 预览（只读），再向客户汇总：绿 / 黄 / 红各多少行、换了哪些料、哪些不贴、哪些客供、预估金额（**估价，不是最终报价**：有库存按售价，无库存为预估）。**等客户明确说可以提交**再往下走。
 2. `submit_bom(order_id, idempotency_key)` 预览：返回提交校验结果、DFM 门禁结论、估价、系统自动判为不贴的行 ID、`preview_token`。
    还有未核对的行时会列出来，回到 7b 处理。
-3. 把系统自动判为不贴的行（位号 + 原文）列给客户确认，客户同意后执行：
+3. 汇总里要把系统自动判为不贴的行（位号 + 原文）单列给客户确认。客户对汇总（含不贴、客供、换料、估价）同意后才执行：
    `submit_bom(order_id, confirm=true, preview_token, idempotency_key, auto_no_mount_item_ids=<预览给出的 ID 列表>, dfm_warning_confirmation=<如有>)`。
 4. 提交后订单进入**待审核**，由晚成鸟工程与报价人员审核并给出正式报价；**审核报价后才需要付款**（Step 8）。
    预览后有任何一行被改动（包括客户在网页上改），执行会返回 409 和新预览，重新汇总给客户再提交。
@@ -392,9 +391,11 @@ zip 内文件按常规命名以便后端正确分类：
 1. `get_order_detail(order_id)` 查状态与正式金额；状态显示待客户确认时：
    `confirm_order(order_id, idempotency_key)` 预览（应付金额、状态、收货地址），讲给客户，同意后带 `preview_token` 与 `confirm=true` 执行。
 2. `get_order_gerber_quality(order_id)`：非纯 SMT 订单付款前必查；若 `NOT_MANUFACTURABLE`，**把 `customerIssues` 原样讲给客户**，
-   客户同意继续时付款要带 `acknowledge_gerber_quality=true` 和 `gerber_quality_digest`（不得替客户默认同意）。
+   客户同意继续时付款要带 `acknowledge_gerber_quality=true` 和 `gerber_quality_digest`（取自返回的 `gerberQualityDigest`；不得替客户默认同意）。
+   `UNEVALUATED`（待评估）时稍后重查，不要当作通过。
 3. `create_payment(order_id, payment_method="WECHAT" 或 "ALIPAY", idempotency_key, ...)` 先预览金额，客户同意后带 `preview_token`、`confirm=true` 执行，
-   拿到付款二维码给客户扫码；`query_payment_status(payment_id)` 查到账。
+   拿到付款二维码给客户扫码；`query_payment_status(payment_id)` 查到账。客户想换支付方式时先 `close_payment` 关闭未付单（同样先预览）。
+   确认订单或付款若提示**收货地址**需要客户确认，把问题原样转述给客户、取得答复后再处理，不要自行代填。
 4. **月结客户**不在线支付订单货款；**已有部分收款**的订单不能再在线发起，提示客户联系业务员。
 5. 后续若有**补款单**：`list_order_supplements` 查看；月结客户用 `confirm_monthly_supplement` 逐笔确认，预付客户用 `pay_supplement` 取补款二维码（都按预览令牌流程）。
 6. 缺料时晚成鸟会发缺料确认单：`list_shortage_confirmations` / `get_shortage_confirmation_detail` 查看，
@@ -426,7 +427,8 @@ zip 内文件按常规命名以便后端正确分类：
 1. 用户提供原订单号或生产代号
 2. `get_order_detail(order_id)` 获取 `productionCode`
 3. 询问是否调整数量/交期
-4. `create_repeat_order(...)` 先预览（返单属甲级），讲给客户，同意后带 `preview_token`、`idempotency_key`、`confirm=true` 执行
+4. `create_repeat_order(...)` 先预览（返单属甲级），讲给客户，同意后带 `preview_token`、`idempotency_key`、`confirm=true` 执行。
+   若返回 `confirmation_required`（保留 SMT 但不再单独做钢网），先向客户转述，客户同意后才以 `confirm_smt_without_standalone_stencil=true` 重试
 5. 自检（同 Step 6）；返单含 SMT 时同样走 Step 7 核对 BOM
 
 ---
@@ -477,7 +479,7 @@ zip 内文件按常规命名以便后端正确分类：
 | SMT > PCB | 提示调整数量关系 |
 | DIP > SMT | 提示调整数量关系 |
 | 手机号格式错 | 追问 11 位正确号码 |
-| 优惠券锁定失败 | 展示错误原因，可能券已过期或不满足门槛 |
+| 想用优惠券 | MCP 建单不能直接带券，告知客户联系业务员在报价或付款环节处理 |
 | 内网 URL 不可访问 | 改用 upload_order_file(file_base64=...) 或分块上传 |
 | 409 内容已变更 / 回执或令牌失效 | 重新读取最新状态（`get_bom_match_status` / 重新预览），必要时重新问客户后再执行 |
 | 同一幂等键内容不同被拒 | 这是一次新操作，换新的 `idempotency_key` |
@@ -494,6 +496,8 @@ zip 内文件按常规命名以便后端正确分类：
 |------|----------|
 | 查我的地址 | `list_addresses` |
 | 新建地址 | `create_address` |
+| 修改 / 设默认地址 | `update_address` / `set_default_address` |
+| 关闭未付支付单 | `close_payment` |
 | 上传文件（统一入口） | `upload_order_file` |
 | 大文件分块上传（>10MB 备选） | `start_chunked_upload` → `upload_file_chunk` → `complete_chunked_upload` |
 | 创建订单 | `create_order` |
